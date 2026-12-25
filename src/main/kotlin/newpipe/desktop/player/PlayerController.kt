@@ -10,6 +10,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import newpipe.desktop.data.HistoryStore
@@ -79,6 +80,12 @@ class PlayerController(
     private var pendingAudio: String? = null
     private var pendingSeek: Double? = null
     private var triedYtDlp = false
+
+    /** Automatic retries of the current song after a playback error (like clicking it again). */
+    private var retries = 0
+    private var retryJob: Job? = null
+    /** Where playback started after the last load; 10 s of good playback past it clears [retries]. */
+    private var loadedFrom = 0.0
     private var triedYouTube = false
     @Volatile private var lastPosSent = -1.0
 
@@ -263,13 +270,15 @@ class PlayerController(
 
     // ---------------- internals ----------------
 
-    private fun loadCurrent(seekTo: Double? = null) {
+    private fun loadCurrent(seekTo: Double? = null, retry: Boolean = false) {
         val item = current ?: return
+        if (!retry) { retries = 0; retryJob?.cancel() }
         shufflePlayed.remove(item.url)
         shufflePlayed.add(item.url)
         if (shufflePlayed.size > 500) shufflePlayed.removeAt(0)
         loadJob?.cancel()
-        details = null; error = null; loading = true; sourceLabel = ""; backupNotice = null
+        details = null; error = null; loading = true; sourceLabel = ""
+        if (!retry) backupNotice = null
         triedYouTube = false
         position = 0.0; duration = item.durationSec.coerceAtLeast(0).toDouble()
         loadJob = scope.launch {
@@ -300,10 +309,35 @@ class PlayerController(
                 } else if (item.serviceId == Service.SOUNDCLOUD.id && tryYouTubeInstead(item, "SoundCloud couldn't play this song.")) {
                     history.add(item)
                 } else {
-                    loading = false
-                    error = friendlyError(e)
+                    failOrRetry(friendlyError(e))
                 }
             }
+        }
+    }
+
+    /**
+     * A song failed to play. Often it's a passing hiccup (a slow or refused request) and loading it
+     * again works, so do that automatically, up to [MAX_RETRIES] times, from where it stopped.
+     * Only after that is the error shown.
+     */
+    private fun failOrRetry(message: String) {
+        val item = current
+        if (item == null || item.serviceId == Service.LOCAL.id || retries >= MAX_RETRIES) {
+            loading = false
+            error = message
+            return
+        }
+        retries++
+        val n = retries
+        val resumeAt = position.takeIf { it > 1 }
+        loading = true
+        error = null
+        backupNotice = "Couldn't play this — retrying… ($n/$MAX_RETRIES)"
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(1200L * n)
+            // only if the same song is still the current one
+            if (current?.url == item.url) loadCurrent(resumeAt, retry = true)
         }
     }
 
@@ -333,7 +367,7 @@ class PlayerController(
         val src = try {
             d.direct ?: repo.selectSources(d.info ?: throw NoStreamsException("No stream info"), mode, maxHeight)
         } catch (e: Exception) {
-            loading = false; error = friendlyError(e); return
+            failOrRetry(friendlyError(e)); return
         }
         // SoundCloud sometimes only hands out a 30 second preview (Go+ songs): get the full song from YouTube
         if (d.item.serviceId == Service.SOUNDCLOUD.id && isSoundCloudPreview(src.mainUrl) &&
@@ -397,8 +431,7 @@ class PlayerController(
                 throw e
             } catch (e: Exception) {
                 e.printStackTrace()
-                loading = false
-                error = if (e is NoStreamsException) friendlyError(e) else "$why Looking it up on YouTube failed too: ${friendlyError(e)}"
+                failOrRetry(if (e is NoStreamsException) friendlyError(e) else "$why Looking it up on YouTube failed too: ${friendlyError(e)}")
             }
         }
         return true
@@ -474,6 +507,7 @@ class PlayerController(
                         (details?.item ?: current)?.let { history.add(it) }
                     }
                     position = p
+                    if (retries > 0 && p - loadedFrom > 10) retries = 0
                 }
                 "duration" -> (e.value as? Double)?.let { duration = it }
                 "paused-for-cache" -> buffering = e.value as? Boolean ?: false
@@ -485,6 +519,7 @@ class PlayerController(
                 val audio = pendingAudio
                 val seekTo = pendingSeek
                 pendingAudio = null; pendingSeek = null
+                loadedFrom = seekTo ?: 0.0
                 scope.launch(mpvThread) {
                     if (audio != null) m.command("audio-add", audio, "select")
                     if (seekTo != null) m.command("seek", seekTo.toString(), "absolute")
@@ -496,12 +531,15 @@ class PlayerController(
                     !(current?.takeIf { it.serviceId == Service.SOUNDCLOUD.id }
                         ?.let { tryYouTubeInstead(details?.item ?: it, "SoundCloud couldn't play this song.") } ?: false)
                 ) {
-                    loading = false
-                    error = "Playback failed (mpv error ${e.error})."
+                    failOrRetry("Playback failed (mpv error ${e.error}).")
                 }
             }
             MpvEvent.Shutdown -> Unit
         }
+    }
+
+    private companion object {
+        const val MAX_RETRIES = 2
     }
 
     private fun friendlyError(e: Throwable): String = when (e) {
