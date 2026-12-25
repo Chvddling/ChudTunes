@@ -86,6 +86,10 @@ class PlayerController(
     private var retryJob: Job? = null
     /** Where playback started after the last load; 10 s of good playback past it clears [retries]. */
     private var loadedFrom = 0.0
+    /** Where the current load should start, kept until playback gets going, so a second retry doesn't lose it. */
+    private var resumeFrom: Double? = null
+    /** The current song is already in the play counter (retries must not count again). */
+    private var counted = false
     private var triedYouTube = false
     @Volatile private var lastPosSent = -1.0
 
@@ -272,7 +276,8 @@ class PlayerController(
 
     private fun loadCurrent(seekTo: Double? = null, retry: Boolean = false) {
         val item = current ?: return
-        if (!retry) { retries = 0; retryJob?.cancel() }
+        if (!retry) { retries = 0; retryJob?.cancel(); counted = false }
+        resumeFrom = seekTo
         shufflePlayed.remove(item.url)
         shufflePlayed.add(item.url)
         if (shufflePlayed.size > 500) shufflePlayed.removeAt(0)
@@ -289,7 +294,7 @@ class PlayerController(
                 if (index in queue.indices && queue[index].url == item.url) {
                     queue = queue.toMutableList().also { it[index] = d.item }
                 }
-                history.add(d.item)
+                countPlay(d.item)
                 startPlayback(d, seekTo)
             } catch (e: CancellationException) {
                 throw e
@@ -299,21 +304,31 @@ class PlayerController(
                 if (e is ContentNotAvailableException && item.serviceId == Service.SOUNDCLOUD.id &&
                     tryYouTubeInstead(item, "SoundCloud won't stream this song here (${friendlyError(e)}).")
                 ) {
-                    history.add(item)
+                    countPlay(item)
                     return@launch
                 }
                 // NewPipeExtractor couldn't handle it (e.g. YouTube changed something): try the yt-dlp backup.
                 if (e !is ReCaptchaException && item.serviceId != Service.SQUIDIFY.id && item.serviceId != Service.LOCAL.id && YtDlp.ready && playWithYtDlp(item, seekTo)) {
                     backupNotice = "NewPipe couldn't load this (${e.message ?: e::class.simpleName}) — playing through the yt-dlp backup."
-                    history.add(item)
+                    countPlay(item)
                 } else if (item.serviceId == Service.SOUNDCLOUD.id && tryYouTubeInstead(item, "SoundCloud couldn't play this song.")) {
-                    history.add(item)
+                    countPlay(item)
                 } else {
                     failOrRetry(friendlyError(e))
                 }
             }
         }
     }
+
+    /** Counts one play per start of a song, however many retries it takes. */
+    private fun countPlay(item: VideoItem) {
+        if (counted) return
+        counted = true
+        history.add(item)
+    }
+
+    /** Where to continue the current song after a failure. */
+    private fun resumePoint(): Double? = position.takeIf { it > 1 } ?: resumeFrom
 
     /**
      * A song failed to play. Often it's a passing hiccup (a slow or refused request) and loading it
@@ -329,10 +344,10 @@ class PlayerController(
         }
         retries++
         val n = retries
-        val resumeAt = position.takeIf { it > 1 }
+        val resumeAt = resumePoint()
         loading = true
         error = null
-        backupNotice = "Couldn't play this — retrying… ($n/$MAX_RETRIES)"
+        backupNotice = "$RETRY_NOTICE ($n/$MAX_RETRIES)"
         retryJob?.cancel()
         retryJob = scope.launch {
             delay(1200L * n)
@@ -394,7 +409,7 @@ class PlayerController(
         val item = current ?: return false
         if (item.serviceId == Service.SQUIDIFY.id || item.serviceId == Service.LOCAL.id) return false
         if (triedYtDlp || mpv == null) return false
-        val ok = playWithYtDlp(item, position.takeIf { it > 1 })
+        val ok = playWithYtDlp(item, resumePoint())
         if (ok) backupNotice = "The direct stream failed — playing through the yt-dlp backup."
         return ok
     }
@@ -507,6 +522,7 @@ class PlayerController(
                         (details?.item ?: current)?.let { history.add(it) }
                     }
                     position = p
+                    if (p > 1) resumeFrom = null
                     if (retries > 0 && p - loadedFrom > 10) retries = 0
                 }
                 "duration" -> (e.value as? Double)?.let { duration = it }
@@ -520,6 +536,7 @@ class PlayerController(
                 val seekTo = pendingSeek
                 pendingAudio = null; pendingSeek = null
                 loadedFrom = seekTo ?: 0.0
+                if (backupNotice?.startsWith(RETRY_NOTICE) == true) backupNotice = null
                 scope.launch(mpvThread) {
                     if (audio != null) m.command("audio-add", audio, "select")
                     if (seekTo != null) m.command("seek", seekTo.toString(), "absolute")
@@ -540,6 +557,7 @@ class PlayerController(
 
     private companion object {
         const val MAX_RETRIES = 2
+        const val RETRY_NOTICE = "Couldn't play this — retrying…"
     }
 
     private fun friendlyError(e: Throwable): String = when (e) {
